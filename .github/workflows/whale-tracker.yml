@@ -1,0 +1,90 @@
+name: Whale Tracker
+
+on:
+  workflow_dispatch:
+    inputs:
+      perintah:
+        description: "sekali = pengecekan biasa, cek = tes sumber data, telegram-test = kirim contoh ke Telegram"
+        default: sekali
+        type: choice
+        options: [sekali, cek, telegram-test]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: whale-tracker-${{ inputs.perintah || 'sekali' }}
+  cancel-in-progress: false
+
+jobs:
+  bot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Ambil catatan bot
+        run: |
+          mkdir -p data
+          for i in 1 2 3; do
+            set +e
+            git ls-remote --exit-code --heads origin data > /dev/null
+            kode=$?
+            set -e
+            if [ "$kode" = "2" ]; then echo "Belum ada catatan. Ini putaran pertama."; exit 0; fi
+            if [ "$kode" = "0" ] && git fetch -q --depth=1 origin data; then
+              git archive FETCH_HEAD | tar -x -C data
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Catatan tidak bisa dibaca. Berhenti supaya catatan lama tidak tertimpa."
+          exit 1
+
+      - name: Ambil riwayat wallet
+        uses: actions/cache/restore@v5
+        with:
+          path: simpanan
+          key: simpanan-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: simpanan-
+
+      - name: Pasang library
+        run: |
+          python3 -m pip install --break-system-packages --disable-pip-version-check -q -r requirements.txt
+          if ! command -v google-chrome > /dev/null; then
+            curl -sSfLo /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+            sudo apt-get install -y -qq /tmp/chrome.deb
+          fi
+
+      - name: Jalankan bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PERINTAH: ${{ inputs.perintah || 'sekali' }}
+          PYTHONUNBUFFERED: "1"
+        run: python3 bot.py "$PERINTAH"
+
+      - name: Simpan catatan bot
+        if: always() && (inputs.perintah || 'sekali') == 'sekali'
+        env:
+          GIT_AUTHOR_NAME: whale-tracker
+          GIT_AUTHOR_EMAIL: whale-tracker@users.noreply.github.com
+          GIT_COMMITTER_NAME: whale-tracker
+          GIT_COMMITTER_EMAIL: whale-tracker@users.noreply.github.com
+        run: |
+          [ -f data/state.json ] || exit 0
+          export GIT_INDEX_FILE=/tmp/index_data
+          git --work-tree=data add -A -f .
+          commit=$(git commit-tree "$(git write-tree)" -m "catatan bot")
+          for i in 1 2 3; do
+            git push -q -f origin "$commit":refs/heads/data && exit 0
+            sleep 5
+          done
+          exit 1
+
+      - name: Simpan riwayat wallet
+        if: always() && (inputs.perintah || 'sekali') == 'sekali'
+        uses: actions/cache/save@v5
+        with:
+          path: simpanan
+          key: simpanan-${{ github.run_id }}-${{ github.run_attempt }}
